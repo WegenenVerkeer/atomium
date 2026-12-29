@@ -2,11 +2,14 @@ package be.wegenenverkeer.atomium.client;
 
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Single;
+import io.reactivex.rxjava3.processors.FlowableProcessor;
+import io.reactivex.rxjava3.processors.PublishProcessor;
 import org.reactivestreams.Publisher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -15,9 +18,18 @@ public class AtomiumFeed<E> {
 
     private static final String FIRST_PAGE = "";
     private final PageFetcher<E> pageFetcher;
+    private final FlowableProcessor<Void> closed;
 
     public AtomiumFeed(PageFetcher<E> pageFetcher) {
+        this(pageFetcher, PublishProcessor.create());
+    }
+
+    /**
+     * Create a feed whose subscriptions are cancelled when the client completes the close signal.
+     */
+    public AtomiumFeed(PageFetcher<E> pageFetcher, FlowableProcessor<Void> closed) {
         this.pageFetcher = pageFetcher;
+        this.closed = closed;
     }
 
     private int retryCount = 0;
@@ -25,11 +37,15 @@ public class AtomiumFeed<E> {
     public Flowable<FeedEntry<E>> fetchEntries(FeedPositionStrategy feedPositionStrategy) {
         AtomicReference<CachedFeedPage<E>> previousPage = new AtomicReference<>(null);
 
+        // Cancel the whole poll, including waits for a position and delays between retries.
+        Flowable<Void> cancellation = closed.concatWith(
+                Flowable.error(() -> new CancellationException("Atomium client is closed")));
         return infiniteZeroes() // recursion breaks backpressure, so we're using a generator of infinite zeroes
-                .concatMap(t -> fetchEntries(feedPositionStrategy, previousPage), 1);
+                .concatMap(t -> fetchEntries(feedPositionStrategy, previousPage), 1)
+                .takeUntil(cancellation);
     }
 
-    private Publisher<? extends FeedEntry<E>> fetchEntries(FeedPositionStrategy feedPositionStrategy, AtomicReference<CachedFeedPage<E>> previousPageRef) {
+    private Publisher<FeedEntry<E>> fetchEntries(FeedPositionStrategy feedPositionStrategy, AtomicReference<CachedFeedPage<E>> previousPageRef) {
         return getPreviousPage(previousPageRef)
                 .flatMap(previousPage -> feedPositionStrategy.getNextFeedPosition(previousPage) // get next feed position
                         .flatMap(feedPosition -> fetchPage(feedPosition, previousPage) // fetch entries
@@ -53,7 +69,8 @@ public class AtomiumFeed<E> {
             return Single.just(previousPage.get());
         } else {
             logger.debug("First fetch, no eTag");
-            return fetchHeadPage().map(feedPage -> new CachedFeedPage<>(feedPage.getLinks(), feedPage.getEntries(), Optional.empty()));
+            return fetchPageWithRetry(FIRST_PAGE, Optional.empty())
+                    .map(feedPage -> new CachedFeedPage<>(feedPage.getLinks(), feedPage.getEntries(), Optional.empty()));
         }
     }
 
@@ -73,13 +90,21 @@ public class AtomiumFeed<E> {
 
     Single<CachedFeedPage<E>> fetchPage(FeedPosition feedPosition, CachedFeedPage<E> previousPage) {
         if (feedPosition.getPageUrl().equals(previousPage.getSelfHref())) {
-            return fetchPage(feedPosition.pageUrl, previousPage.etag);
+            return fetchPageWithRetry(feedPosition.pageUrl, previousPage.etag);
         } else {
-            return fetchPage(feedPosition.pageUrl, Optional.empty());
+            return fetchPageWithRetry(feedPosition.pageUrl, Optional.empty());
         }
     }
 
     public Single<CachedFeedPage<E>> fetchPage(String pageUrl, Optional<String> eTag) {
+        if (closed.hasComplete()) {
+            return Single.error(new CancellationException("Atomium client is closed"));
+        }
+        return fetchPageWithRetry(pageUrl, eTag).takeUntil(closed);
+    }
+
+    // Only the outer subscription should observe cancellation, never the retry strategy.
+    private Single<CachedFeedPage<E>> fetchPageWithRetry(String pageUrl, Optional<String> eTag) {
         return pageFetcher.fetch(pageUrl, eTag)
                 .retryWhen(throwableFlowable -> throwableFlowable
                         .doOnNext(throwable -> logger.error("Problem fetching page '{}' with eTag '{}'", pageUrl, eTag, throwable))
